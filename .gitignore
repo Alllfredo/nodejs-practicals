@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/
+runs/
+.env
+deploy/k8s/secret.yaml
+*.log

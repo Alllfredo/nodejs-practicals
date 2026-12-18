@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint and type-check
+        run: npm run lint
+      - name: Run unit tests
+        run: npm test
+
+  integration:
+    needs: verify
+    name: Docker integration and practical demos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Generate local credentials
+        run: npm run setup
+      - name: Build and start the full stack
+        run: docker compose up --build --detach account auth transaction nginx
+      - name: Wait for the routed APIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            echo "Waiting for APIs ($attempt/60)"
+            if curl --fail --silent http://127.0.0.1:8080/api/account/health >/dev/null \
+              && curl --fail --silent http://127.0.0.1:8080/api/auth/health >/dev/null \
+              && curl --fail --silent http://127.0.0.1:8080/api/transaction/health >/dev/null; then
+              echo "All APIs are reachable through nginx."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The APIs did not become ready within five minutes."
+          docker compose ps --all
+          exit 1
+      - name: Run all four practical scenarios against live services
+        env:
+          API_ORIGIN: http://127.0.0.1:8080
+        run: |
+          mkdir -p runs
+          for lab in 1 2 3 4; do
+            node scripts/demo.cjs "$lab"
+          done
+      - name: Record service status
+        if: always()
+        run: |
+          mkdir -p runs
+          docker compose ps --all > runs/compose-status.txt 2>&1 || true
+      - name: Upload integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-evidence
+          path: runs/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes --remove-orphans

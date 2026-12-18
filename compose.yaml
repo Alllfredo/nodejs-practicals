@@ -1,0 +1,221 @@
+name: nodejs-practicals
+
+x-app-environment: &app-environment
+  NODE_ENV: production
+  LAB: "4"
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_USER: student
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  REDIS_URL: redis://redis:6379
+  KAFKA_BROKERS: kafka:9092
+  ACCOUNT_URL: http://account:9000/api/account
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set JWT_ACCESS_SECRET in .env}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET in .env}
+  INTERNAL_SECRET: ${INTERNAL_SECRET:?Set INTERNAL_SECRET in .env}
+
+services:
+  account:
+    image: nodejs-account:1
+    build: {context: ., dockerfile: Dockerfile}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9000:9000"]
+    environment:
+      <<: *app-environment
+      SERVICE: account
+      PORT: "9000"
+      DB_NAME: account-db
+    depends_on:
+      account-migration: {condition: service_completed_successfully}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/api/account/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    labels: ["app=nodejs-practicals", "service=account"]
+
+  auth:
+    image: nodejs-auth:1
+    build: {context: ., dockerfile: Dockerfile}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9001:9001"]
+    environment:
+      <<: *app-environment
+      SERVICE: auth
+      PORT: "9001"
+      DB_NAME: account-db
+    depends_on:
+      account: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9001/api/auth/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    labels: ["app=nodejs-practicals", "service=auth"]
+
+  transaction:
+    image: nodejs-transaction:1
+    build: {context: ., dockerfile: Dockerfile}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9002:9002"]
+    environment:
+      <<: *app-environment
+      SERVICE: transaction
+      PORT: "9002"
+      DB_NAME: transaction-db
+    depends_on:
+      transaction-migration: {condition: service_completed_successfully}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9002/api/transaction/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    labels: ["app=nodejs-practicals", "service=transaction"]
+
+  account-migration:
+    image: nodejs-account-migration:1
+    build: {context: ., dockerfile: Dockerfile.migration}
+    restart: "no"
+    environment:
+      <<: *app-environment
+      SERVICE: account
+      DB_NAME: account-db
+    depends_on:
+      postgres: {condition: service_healthy}
+    labels: ["app=nodejs-practicals", "service=account-migration"]
+
+  transaction-migration:
+    image: nodejs-transaction-migration:1
+    build: {context: ., dockerfile: Dockerfile.migration}
+    restart: "no"
+    environment:
+      <<: *app-environment
+      SERVICE: transaction
+      DB_NAME: transaction-db
+    depends_on:
+      postgres: {condition: service_healthy}
+    labels: ["app=nodejs-practicals", "service=transaction-migration"]
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:5132:5432"]
+    environment:
+      POSTGRES_USER: student
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_DB: account-db
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U student -d account-db"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    labels: ["app=nodejs-practicals", "service=postgres"]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:6379:6379"]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    labels: ["app=nodejs-practicals", "service=redis"]
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.1
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: "2181"
+      ZOOKEEPER_TICK_TIME: "2000"
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+    ports: ["22181:2181"]
+    volumes: ["zookeeper-data:/var/lib/zookeeper/data", "zookeeper-log:/var/lib/zookeeper/log"]
+    healthcheck:
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 3"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    labels: ["app=nodejs-practicals", "service=zookeeper"]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.1
+    restart: unless-stopped
+    depends_on:
+      zookeeper: {condition: service_healthy}
+    environment:
+      KAFKA_BROKER_ID: "1"
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports: ["29092:29092"]
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/bin/kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    labels: ["app=nodejs-practicals", "service=kafka"]
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    restart: unless-stopped
+    depends_on:
+      kafka: {condition: service_healthy}
+    environment:
+      KAFKA_CLUSTERS_0_NAME: nodejs-practicals
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      JAVA_OPTS: "-Xms64m -Xmx192m"
+    ports: ["29093:8080"]
+    labels: ["app=nodejs-practicals", "service=kafka-ui"]
+
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    restart: unless-stopped
+    depends_on:
+      redis: {condition: service_healthy}
+    environment:
+      REDIS_HOSTS: local:redis:6379
+    ports: ["29094:8081"]
+    labels: ["app=nodejs-practicals", "service=redis-commander"]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+    depends_on:
+      account: {condition: service_healthy}
+      auth: {condition: service_healthy}
+      transaction: {condition: service_healthy}
+    labels: ["app=nodejs-practicals", "service=nginx"]
+
+volumes:
+  postgres-data:
+  redis-data:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-data:
